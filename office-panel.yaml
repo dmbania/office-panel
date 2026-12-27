@@ -1,0 +1,982 @@
+# Office Panel - Guition ESP32-S3-4848S040 (4", 480x480)
+# Three screens you swipe between: Today, Music, Lights.
+# Wifi details and keys are in secrets.yaml. Change what the panel controls here:
+substitutions:
+  ha_url: "http://192.168.86.66:8123"
+  weather: weather.forecast_home
+  events: sensor.todays_events
+  player: media_player.office_speaker_2
+  light_1: switch.desk_lights
+  light_1_name: "Desk Lights"
+  light_2: switch.desk_lamp_socket_1
+  light_2_name: "Desk Lamp"
+  light_3: switch.light_plugs_switch
+  light_3_name: "Floor Lamps"
+  light_4: switch.office_light_plugs_bar_light_switch
+  light_4_name: "Bar Light"
+  dimmer: light.govee_pixel
+  dimmer_name: "Govee Pixel"
+  scene_on: scene.office_ambience
+  scene_off: scene.office_ambiance_off
+
+  # Colors
+  c_bg: "0x0B0F14"
+  c_card: "0x1B232C"
+  c_text: "0xF2F5F7"
+  c_muted: "0x93A1AF"
+  c_accent: "0xFFC15E"
+  c_dark: "0x1A1300"
+
+esphome:
+  name: office-panel
+  friendly_name: Office Panel
+  includes:
+    - <esp_sleep.h>
+    - <esp_system.h>
+    - <esp_ota_ops.h>
+  on_boot:
+    # This board's screen does not restart cleanly after a software reset.
+    # A 0.1 s deep sleep acts like unplugging it. A wake from deep sleep has
+    # its own reset reason, so this cannot loop.
+    - priority: 800
+      then:
+        - lambda: |-
+            auto reason = esp_reset_reason();
+            if (reason == ESP_RST_SW || reason == ESP_RST_USB) {
+              esp_ota_img_states_t state;
+              const esp_partition_t *running = esp_ota_get_running_partition();
+              if (running != nullptr && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+                  state == ESP_OTA_IMG_PENDING_VERIFY) {
+                id(panel_safe_mode).mark_successful();
+                global_preferences->sync();
+              }
+              esp_sleep_enable_timer_wakeup(100000);
+              esp_deep_sleep_start();
+            }
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Memory settings that keep the RGB screen stable alongside wifi
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+      CONFIG_ESP_TASK_WDT_TIMEOUT_S: "30"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  hardware_uart: UART0
+  level: INFO
+
+safe_mode:
+  id: panel_safe_mode
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # If your wifi can't be reached, the panel opens this network so you can fix it
+  ap:
+    ssid: "Office Panel Setup"
+    password: !secret fallback_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret api_key
+  on_client_connected:
+    - lvgl.widget.hide: offline_icon
+    - delay: 3s
+    - script.execute: update_forecast
+  on_client_disconnected:
+    - if:
+        condition:
+          not:
+            api.connected:
+        then:
+          - lvgl.widget.show: offline_icon
+
+http_request:
+  verify_ssl: false
+  timeout: 8s
+  useragent: esphome
+
+# ---------------------------------------------------------------- Hardware
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO38
+    frequency: 150Hz
+    min_power: 0.03
+    zero_means_zero: true
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Backlight
+    output: backlight_pwm
+    restore_mode: RESTORE_DEFAULT_ON
+    default_transition_length: 0s
+    gamma_correct: 1.0
+
+button:
+  - platform: restart
+    name: Restart
+
+spi:
+  - id: lcd_spi
+    clk_pin: GPIO48
+    mosi_pin: GPIO47
+
+i2c:
+  sda: GPIO19
+  scl:
+    number: GPIO45
+    ignore_strapping_warning: true
+
+display:
+  - platform: mipi_rgb
+    model: GUITION-4848S040
+    id: panel_display
+    pclk_frequency: 7MHz
+    update_interval: never
+    auto_clear_enabled: false
+    transform:
+      mirror_x: false
+      mirror_y: false
+
+touchscreen:
+  - platform: gt911
+    id: panel_touch
+    display: panel_display
+    update_interval: 16ms
+    calibration:
+      x_min: 0
+      x_max: 480
+      y_min: 0
+      y_max: 480
+
+# ------------------------------------------------------------------- Fonts
+font:
+  - file: "gfonts://Roboto@300"
+    id: font_clock
+    size: 116
+    bpp: 4
+    glyphs: "0123456789:-"
+  - file: "gfonts://Roboto@400"
+    id: font_large
+    size: 38
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+  - file: "gfonts://Roboto@500"
+    id: font_title
+    size: 28
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+  - file: "gfonts://Roboto@400"
+    id: font_body
+    size: 23
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+  - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+    id: icons
+    size: 40
+    bpp: 4
+    glyphs: &icon_glyphs
+      - "\U000F0599"  # sunny
+      - "\U000F0594"  # clear night
+      - "\U000F0590"  # cloudy
+      - "\U000F0595"  # partly cloudy
+      - "\U000F0597"  # rainy
+      - "\U000F0596"  # pouring
+      - "\U000F0598"  # snowy
+      - "\U000F067F"  # snowy-rainy
+      - "\U000F0593"  # lightning
+      - "\U000F067E"  # lightning-rainy
+      - "\U000F0591"  # fog
+      - "\U000F0592"  # hail
+      - "\U000F059D"  # windy
+      - "\U000F05D6"  # exceptional
+      - "\U000F040A"  # play
+      - "\U000F03E4"  # pause
+      - "\U000F04AD"  # next
+      - "\U000F04AE"  # previous
+      - "\U000F057E"  # volume
+      - "\U000F075A"  # music note
+      - "\U000F0335"  # light bulb
+      - "\U000F095F"  # desk lamp
+      - "\U000F08DD"  # floor lamp
+      - "\U000F1051"  # LED strip
+      - "\U000F03D8"  # palette
+      - "\U000F0425"  # power
+      - "\U000F05AA"  # wifi off
+  - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
+    id: icons_large
+    size: 76
+    bpp: 4
+    glyphs: *icon_glyphs
+
+# --------------------------------------------------------------- Album art
+online_image:
+  - id: album_art
+    url: "${ha_url}/static/icons/favicon-192x192.png"
+    format: JPEG
+    type: RGB565
+    byte_order: little_endian
+    resize: 480x480
+    update_interval: never
+    on_download_finished:
+      - lvgl.image.update:
+          id: art_image
+          src: album_art
+      - lvgl.widget.show: art_image
+      - lvgl.widget.hide: art_placeholder
+    on_error:
+      - lvgl.widget.hide: art_image
+      - lvgl.widget.show: art_placeholder
+
+# ------------------------------------------------------ Time and forecast
+time:
+  - platform: homeassistant
+    id: ha_time
+    on_time_sync:
+      - script.execute: update_clock
+    on_time:
+      - seconds: 0
+        then:
+          - script.execute: update_clock
+      - seconds: 30
+        minutes: 0
+        then:
+          - script.execute: update_forecast
+
+script:
+  - id: update_clock
+    then:
+      - if:
+          condition:
+            time.has_time:
+          then:
+            - lvgl.label.update:
+                id: clock_label
+                text: !lambda |-
+                  auto now = id(ha_time).now();
+                  int hour = now.hour % 12;
+                  char buf[8];
+                  snprintf(buf, sizeof(buf), "%d:%02d", hour == 0 ? 12 : hour, now.minute);
+                  return std::string(buf);
+            - lvgl.label.update:
+                id: date_label
+                text: !lambda |-
+                  auto now = id(ha_time).now();
+                  return now.strftime("%A, %B ") + std::to_string(now.day_of_month);
+
+  - id: update_forecast
+    mode: restart
+    then:
+      - if:
+          condition:
+            api.connected:
+          then:
+            - homeassistant.action:
+                action: weather.get_forecasts
+                data:
+                  entity_id: ${weather}
+                  type: daily
+                capture_response: true
+                response_template: >-
+                  {% set f = response['${weather}'].forecast[0] %}High {{ f.temperature | round | int }}°  Low {{ f.templow | round | int }}°
+                on_success:
+                  - lvgl.label.update:
+                      id: forecast_label
+                      text: !lambda |-
+                        const char *text = response["response"].as<const char *>();
+                        return std::string(text == nullptr ? "" : text);
+                on_error:
+                  - logger.log:
+                      level: WARN
+                      format: "Forecast request failed"
+
+  - id: show_track
+    then:
+      - lvgl.label.update:
+          id: title_label
+          text: !lambda |-
+            auto t = id(media_title).state;
+            return t.empty() || t == "None" ? std::string("Nothing playing") : t;
+      - lvgl.label.update:
+          id: artist_label
+          text: !lambda |-
+            auto a = id(media_artist).state;
+            return a == "None" ? std::string("") : a;
+
+# ---------------------------------------------------- Home Assistant state
+text_sensor:
+  - platform: homeassistant
+    id: weather_state
+    entity_id: ${weather}
+    on_value:
+      - lvgl.label.update:
+          id: weather_icon
+          text: !lambda |-
+            if (x == "sunny") return std::string("\U000F0599");
+            if (x == "clear-night") return std::string("\U000F0594");
+            if (x == "partlycloudy") return std::string("\U000F0595");
+            if (x == "rainy") return std::string("\U000F0597");
+            if (x == "pouring") return std::string("\U000F0596");
+            if (x == "snowy") return std::string("\U000F0598");
+            if (x == "snowy-rainy") return std::string("\U000F067F");
+            if (x == "lightning") return std::string("\U000F0593");
+            if (x == "lightning-rainy") return std::string("\U000F067E");
+            if (x == "fog") return std::string("\U000F0591");
+            if (x == "hail") return std::string("\U000F0592");
+            if (x == "windy" || x == "windy-variant") return std::string("\U000F059D");
+            if (x == "exceptional") return std::string("\U000F05D6");
+            return std::string("\U000F0590");
+
+  - platform: homeassistant
+    id: todays_events
+    entity_id: ${events}
+    on_value:
+      - lvgl.label.update:
+          id: events_label
+          text: !lambda return x;
+
+  - platform: homeassistant
+    id: media_title
+    entity_id: ${player}
+    attribute: media_title
+    on_value:
+      - script.execute: show_track
+
+  - platform: homeassistant
+    id: media_artist
+    entity_id: ${player}
+    attribute: media_artist
+    on_value:
+      - script.execute: show_track
+
+  - platform: homeassistant
+    id: media_state
+    entity_id: ${player}
+    on_value:
+      - lvgl.label.update:
+          id: play_icon
+          text: !lambda |-
+            return x == "playing" ? std::string("\U000F03E4") : std::string("\U000F040A");
+
+  - platform: homeassistant
+    id: media_picture
+    entity_id: ${player}
+    attribute: entity_picture
+    on_value:
+      - if:
+          condition:
+            lambda: 'return x.rfind("http", 0) == 0 || x.rfind("/", 0) == 0;'
+          then:
+            - online_image.set_url:
+                id: album_art
+                url: !lambda |-
+                  std::string url = x[0] == '/' ? std::string("${ha_url}") + x : x;
+                  auto pos = url.find("fmt=png");
+                  if (pos != std::string::npos) url.replace(pos, 7, "fmt=jpeg");
+                  return url;
+          else:
+            - lvgl.widget.hide: art_image
+            - lvgl.widget.show: art_placeholder
+
+sensor:
+  - platform: homeassistant
+    id: outdoor_temp
+    entity_id: ${weather}
+    attribute: temperature
+    on_value:
+      - lvgl.label.update:
+          id: temp_label
+          text:
+            format: "%.0f°"
+            args: [x]
+
+  - platform: homeassistant
+    id: media_volume
+    entity_id: ${player}
+    attribute: volume_level
+    on_value:
+      - if:
+          condition:
+            lambda: 'return !std::isnan(x);'
+          then:
+            - lvgl.slider.update:
+                id: volume_slider
+                value: !lambda return x * 100;
+
+  - platform: homeassistant
+    id: dimmer_brightness
+    entity_id: ${dimmer}
+    attribute: brightness
+    on_value:
+      - lvgl.slider.update:
+          id: dimmer_slider
+          value: !lambda 'return std::isnan(x) ? 0 : x / 2.55f;'
+
+  - platform: wifi_signal
+    name: Wifi Signal
+    update_interval: 60s
+
+binary_sensor:
+  - platform: homeassistant
+    id: light_1_on
+    entity_id: ${light_1}
+    trigger_on_initial_state: true
+    on_state:
+      - lvgl.widget.update:
+          id: light_1_button
+          state:
+            checked: !lambda return x;
+  - platform: homeassistant
+    id: light_2_on
+    entity_id: ${light_2}
+    trigger_on_initial_state: true
+    on_state:
+      - lvgl.widget.update:
+          id: light_2_button
+          state:
+            checked: !lambda return x;
+  - platform: homeassistant
+    id: light_3_on
+    entity_id: ${light_3}
+    trigger_on_initial_state: true
+    on_state:
+      - lvgl.widget.update:
+          id: light_3_button
+          state:
+            checked: !lambda return x;
+  - platform: homeassistant
+    id: light_4_on
+    entity_id: ${light_4}
+    trigger_on_initial_state: true
+    on_state:
+      - lvgl.widget.update:
+          id: light_4_button
+          state:
+            checked: !lambda return x;
+  - platform: homeassistant
+    id: dimmer_on
+    entity_id: ${dimmer}
+    trigger_on_initial_state: true
+    on_state:
+      - lvgl.widget.update:
+          id: dimmer_button
+          state:
+            checked: !lambda return x;
+
+# ----------------------------------------------------------------- Screens
+lvgl:
+  displays: panel_display
+  touchscreens: panel_touch
+  buffer_size: 12%
+  bg_color: ${c_bg}
+  default_font: font_body
+
+  # Go back to Today after 2 minutes, unless music is playing on the Music screen
+  on_idle:
+    - timeout: 2min
+      then:
+        - if:
+            condition:
+              lambda: |-
+                return !(id(media_state).state == "playing" &&
+                         lv_tileview_get_tile_active(id(screens)) == id(music_tile));
+            then:
+              - lvgl.tileview.select:
+                  id: screens
+                  tile_id: today_tile
+                  animated: true
+
+  style_definitions:
+    - id: card
+      bg_color: ${c_card}
+      bg_opa: COVER
+      radius: 22
+      border_width: 0
+      shadow_width: 0
+      text_color: ${c_text}
+    - id: card_on
+      bg_color: ${c_accent}
+      text_color: ${c_dark}
+    - id: plain
+      bg_opa: TRANSP
+      border_width: 0
+      shadow_width: 0
+      pad_all: 0
+      radius: 0
+      text_color: ${c_text}
+
+  # Page dots and the "no connection" icon stay on top of every screen
+  top_layer:
+    widgets:
+      - obj:
+          id: dots
+          align: BOTTOM_MID
+          y: -9
+          width: 62
+          height: 10
+          styles: plain
+          clickable: false
+          scrollable: false
+          widgets:
+            - obj: &dot
+                id: dot_today
+                align: LEFT_MID
+                width: 10
+                height: 10
+                radius: 5
+                border_width: 0
+                pad_all: 0
+                bg_color: ${c_text}
+                bg_opa: 100%
+                clickable: false
+            - obj:
+                <<: *dot
+                id: dot_music
+                align: CENTER
+                bg_opa: 35%
+            - obj:
+                <<: *dot
+                id: dot_lights
+                align: RIGHT_MID
+                bg_opa: 35%
+      - label:
+          id: offline_icon
+          align: TOP_RIGHT
+          x: -14
+          y: 10
+          text: "\U000F05AA"
+          text_font: icons
+          text_color: 0xFF6B6B
+
+  pages:
+    - id: main_page
+      bg_color: ${c_bg}
+      scrollable: false
+      pad_all: 0
+      widgets:
+        - tileview:
+            id: screens
+            width: 480
+            height: 480
+            bg_color: ${c_bg}
+            bg_opa: COVER
+            border_width: 0
+            pad_all: 0
+            scrollbar_mode: "OFF"
+            on_value:
+              - lvgl.obj.update:
+                  id: dot_today
+                  bg_opa: !lambda 'return tile == id(today_tile) ? LV_OPA_COVER : LV_OPA_30;'
+              - lvgl.obj.update:
+                  id: dot_music
+                  bg_opa: !lambda 'return tile == id(music_tile) ? LV_OPA_COVER : LV_OPA_30;'
+              - lvgl.obj.update:
+                  id: dot_lights
+                  bg_opa: !lambda 'return tile == id(lights_tile) ? LV_OPA_COVER : LV_OPA_30;'
+            tiles:
+              # ---------------------------------------------------- Today
+              - id: today_tile
+                row: 0
+                column: 0
+                dir: HOR
+                widgets:
+                  - label:
+                      id: clock_label
+                      align: TOP_MID
+                      y: 14
+                      text: "--:--"
+                      text_font: font_clock
+                      text_color: ${c_text}
+                  - label:
+                      id: date_label
+                      align: TOP_MID
+                      y: 146
+                      text: ""
+                      text_font: font_title
+                      text_color: ${c_muted}
+                  - obj:
+                      align: TOP_MID
+                      y: 194
+                      width: 448
+                      height: 100
+                      styles: card
+                      pad_all: 0
+                      scrollable: false
+                      clickable: false
+                      widgets:
+                        - label:
+                            id: weather_icon
+                            align: LEFT_MID
+                            x: 20
+                            text: "\U000F0590"
+                            text_font: icons_large
+                            text_color: ${c_accent}
+                        - label:
+                            id: temp_label
+                            align: LEFT_MID
+                            x: 116
+                            text: "--°"
+                            text_font: font_large
+                        - label:
+                            id: forecast_label
+                            align: RIGHT_MID
+                            x: -20
+                            text: ""
+                            text_font: font_body
+                            text_color: ${c_muted}
+                  - obj:
+                      align: TOP_MID
+                      y: 306
+                      width: 448
+                      height: 144
+                      styles: card
+                      pad_all: 16
+                      scrollable: false
+                      clickable: false
+                      widgets:
+                        - label:
+                            id: events_label
+                            align: TOP_LEFT
+                            width: 416
+                            height: 112
+                            long_mode: DOT
+                            text: "Waiting for calendar"
+                            text_font: font_body
+
+              # ---------------------------------------------------- Music
+              - id: music_tile
+                row: 0
+                column: 1
+                dir: HOR
+                widgets:
+                  - label:
+                      id: art_placeholder
+                      align: TOP_MID
+                      y: 80
+                      text: "\U000F075A"
+                      text_font: icons_large
+                      text_color: ${c_muted}
+                  - image:
+                      id: art_image
+                      align: CENTER
+                      src: album_art
+                      hidden: true
+                  - obj:
+                      align: BOTTOM_MID
+                      width: 480
+                      height: 236
+                      styles: plain
+                      bg_color: 0x000000
+                      bg_opa: 65%
+                      scrollable: false
+                      clickable: false
+                      widgets:
+                        - label:
+                            id: title_label
+                            align: TOP_MID
+                            y: 12
+                            width: 440
+                            height: 36
+                            long_mode: DOT
+                            text_align: CENTER
+                            text: "Nothing playing"
+                            text_font: font_title
+                        - label:
+                            id: artist_label
+                            align: TOP_MID
+                            y: 50
+                            width: 440
+                            height: 30
+                            long_mode: DOT
+                            text_align: CENTER
+                            text: ""
+                            text_color: 0xC9D2DA
+                        - button:
+                            align: TOP_MID
+                            x: -120
+                            y: 88
+                            width: 76
+                            height: 76
+                            radius: 38
+                            bg_color: 0xFFFFFF
+                            bg_opa: 18%
+                            shadow_width: 0
+                            on_click:
+                              - homeassistant.action:
+                                  action: media_player.media_previous_track
+                                  data:
+                                    entity_id: ${player}
+                            widgets:
+                              - label:
+                                  align: CENTER
+                                  text: "\U000F04AE"
+                                  text_font: icons
+                                  text_color: 0xFFFFFF
+                        - button:
+                            align: TOP_MID
+                            y: 88
+                            width: 76
+                            height: 76
+                            radius: 38
+                            bg_color: ${c_accent}
+                            shadow_width: 0
+                            on_click:
+                              - homeassistant.action:
+                                  action: media_player.media_play_pause
+                                  data:
+                                    entity_id: ${player}
+                            widgets:
+                              - label:
+                                  id: play_icon
+                                  align: CENTER
+                                  text: "\U000F040A"
+                                  text_font: icons
+                                  text_color: ${c_dark}
+                        - button:
+                            align: TOP_MID
+                            x: 120
+                            y: 88
+                            width: 76
+                            height: 76
+                            radius: 38
+                            bg_color: 0xFFFFFF
+                            bg_opa: 18%
+                            shadow_width: 0
+                            on_click:
+                              - homeassistant.action:
+                                  action: media_player.media_next_track
+                                  data:
+                                    entity_id: ${player}
+                            widgets:
+                              - label:
+                                  align: CENTER
+                                  text: "\U000F04AD"
+                                  text_font: icons
+                                  text_color: 0xFFFFFF
+                        - label:
+                            align: BOTTOM_LEFT
+                            x: 40
+                            y: -24
+                            text: "\U000F057E"
+                            text_font: icons
+                            text_color: 0xFFFFFF
+                        - slider:
+                            id: volume_slider
+                            align: BOTTOM_MID
+                            x: 24
+                            y: -38
+                            width: 310
+                            height: 12
+                            min_value: 0
+                            max_value: 100
+                            bg_color: 0xFFFFFF
+                            bg_opa: 30%
+                            indicator:
+                              bg_color: ${c_accent}
+                            knob:
+                              bg_color: ${c_accent}
+                            on_release:
+                              - homeassistant.action:
+                                  action: media_player.volume_set
+                                  data:
+                                    entity_id: ${player}
+                                    volume_level: !lambda 'return str_sprintf("%.2f", x / 100.0f);'
+
+              # --------------------------------------------------- Lights
+              - id: lights_tile
+                row: 0
+                column: 2
+                dir: HOR
+                widgets:
+                  - button: &light_button
+                      id: light_1_button
+                      x: 16
+                      y: 16
+                      width: 218
+                      height: 100
+                      styles: card
+                      pad_left: 14
+                      pad_right: 6
+                      checked:
+                        styles: card_on
+                      on_click:
+                        - homeassistant.action:
+                            action: homeassistant.toggle
+                            data:
+                              entity_id: ${light_1}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F1051"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: ${light_1_name}
+                  - button:
+                      <<: *light_button
+                      id: light_2_button
+                      x: 246
+                      on_click:
+                        - homeassistant.action:
+                            action: homeassistant.toggle
+                            data:
+                              entity_id: ${light_2}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F095F"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: ${light_2_name}
+                  - button:
+                      <<: *light_button
+                      id: light_3_button
+                      y: 128
+                      on_click:
+                        - homeassistant.action:
+                            action: homeassistant.toggle
+                            data:
+                              entity_id: ${light_3}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F08DD"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: ${light_3_name}
+                  - button:
+                      <<: *light_button
+                      id: light_4_button
+                      x: 246
+                      y: 128
+                      on_click:
+                        - homeassistant.action:
+                            action: homeassistant.toggle
+                            data:
+                              entity_id: ${light_4}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F0335"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: ${light_4_name}
+                  - button:
+                      <<: *light_button
+                      id: dimmer_button
+                      y: 240
+                      on_click:
+                        - homeassistant.action:
+                            action: homeassistant.toggle
+                            data:
+                              entity_id: ${dimmer}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F03D8"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: ${dimmer_name}
+                  - obj:
+                      x: 246
+                      y: 240
+                      width: 218
+                      height: 100
+                      styles: card
+                      pad_all: 0
+                      scrollable: false
+                      clickable: false
+                      widgets:
+                        - label:
+                            align: TOP_MID
+                            y: 14
+                            text: "Brightness"
+                            text_color: ${c_muted}
+                        - slider:
+                            id: dimmer_slider
+                            align: BOTTOM_MID
+                            y: -24
+                            width: 166
+                            height: 14
+                            min_value: 0
+                            max_value: 100
+                            bg_color: 0xFFFFFF
+                            bg_opa: 25%
+                            indicator:
+                              bg_color: ${c_accent}
+                            knob:
+                              bg_color: ${c_accent}
+                            on_release:
+                              - homeassistant.action:
+                                  action: light.turn_on
+                                  data:
+                                    entity_id: ${dimmer}
+                                    brightness_pct: !lambda 'return str_sprintf("%.0f", (float) x);'
+                  - button:
+                      <<: *light_button
+                      id: scene_on_button
+                      y: 352
+                      on_click:
+                        - homeassistant.action:
+                            action: scene.turn_on
+                            data:
+                              entity_id: ${scene_on}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F0594"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: "Ambience"
+                  - button:
+                      <<: *light_button
+                      id: scene_off_button
+                      x: 246
+                      y: 352
+                      on_click:
+                        - homeassistant.action:
+                            action: scene.turn_on
+                            data:
+                              entity_id: ${scene_off}
+                      widgets:
+                        - label:
+                            align: LEFT_MID
+                            text: "\U000F0425"
+                            text_font: icons
+                        - label:
+                            align: LEFT_MID
+                            x: 50
+                            text: "Ambience Off"
