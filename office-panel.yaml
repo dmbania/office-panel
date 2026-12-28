@@ -4,20 +4,19 @@
 substitutions:
   ha_url: "http://192.168.86.66:8123"
   weather: weather.forecast_home
-  events: sensor.todays_events
-  player: media_player.office_speaker_2
-  light_1: switch.desk_lights
-  light_1_name: "Desk Lights"
-  light_2: switch.desk_lamp_socket_1
-  light_2_name: "Desk Lamp"
-  light_3: switch.light_plugs_switch
-  light_3_name: "Floor Lamps"
-  light_4: switch.office_light_plugs_bar_light_switch
-  light_4_name: "Bar Light"
-  dimmer: light.govee_pixel
-  dimmer_name: "Govee Pixel"
+  player: media_player.home_assistant_connect_aux_2_176c20
+  # One "Lamps" button switches these three together
+  lamp_1: switch.desk_lamp_socket_1
+  lamp_2: switch.light_plugs_switch
+  lamp_3: switch.office_light_plugs_bar_light_switch
+  lamps_name: "Lamps"
   scene_on: scene.office_ambience
   scene_off: scene.office_ambiance_off
+  # Ambience counts as on while either of these is on
+  ambience_1: switch.office_inner_power_strip_tetris_light
+  ambience_2: switch.office_inner_power_strip_led_lights
+  garage: cover.left_garage_door_door
+  garage_name: "Left Garage"
 
   # Colors
   c_bg: "0x0B0F14"
@@ -53,6 +52,10 @@ esphome:
               esp_sleep_enable_timer_wakeup(100000);
               esp_deep_sleep_start();
             }
+    # Once everything is set up, show the backlight level on the Settings slider
+    - priority: -100
+      then:
+        - script.execute: sync_screen_slider
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -130,6 +133,8 @@ light:
     restore_mode: RESTORE_DEFAULT_ON
     default_transition_length: 0s
     gamma_correct: 1.0
+    on_state:
+      - script.execute: sync_screen_slider
 
 button:
   - platform: restart
@@ -225,6 +230,8 @@ font:
       - "\U000F03D8"  # palette
       - "\U000F0425"  # power
       - "\U000F05AA"  # wifi off
+      - "\U000F06D9"  # garage
+      - "\U000F06DA"  # garage open
   - file: "https://github.com/Templarian/MaterialDesign-Webfont/raw/v7.4.47/fonts/materialdesignicons-webfont.ttf"
     id: icons_large
     size: 76
@@ -266,6 +273,18 @@ time:
           - script.execute: update_forecast
 
 script:
+  # Show the backlight's level on the Settings slider. Does nothing until the
+  # screen has been built, since the backlight can change state before that.
+  - id: sync_screen_slider
+    then:
+      - lambda: |-
+          if (id(screen_slider) == nullptr || id(screen_pct) == nullptr) return;
+          auto v = id(backlight).current_values;
+          int pct = v.is_on() ? (int) lroundf(v.get_brightness() * 100) : 0;
+          if (pct < 5) pct = 5;
+          lv_slider_set_value(id(screen_slider), pct, LV_ANIM_OFF);
+          lv_label_set_text(id(screen_pct), v.is_on() ? str_sprintf("%d%%", pct).c_str() : "Off");
+
   - id: update_clock
     then:
       - if:
@@ -328,6 +347,27 @@ script:
 # ---------------------------------------------------- Home Assistant state
 text_sensor:
   - platform: homeassistant
+    id: garage_state
+    entity_id: ${garage}
+    on_value:
+      - lvgl.widget.update:
+          id: garage_button
+          state:
+            checked: !lambda return x != "closed";
+      - lvgl.label.update:
+          id: garage_icon
+          text: !lambda 'return x == "closed" ? std::string("\U000F06D9") : std::string("\U000F06DA");'
+      - lvgl.label.update:
+          id: garage_status
+          text: !lambda |-
+            if (x == "closed") return std::string("Closed");
+            if (x == "open") return std::string("Open");
+            if (x == "opening") return std::string("Opening...");
+            if (x == "closing") return std::string("Closing...");
+            if (x == "unavailable" || x == "unknown") return std::string("Unavailable");
+            return x;
+
+  - platform: homeassistant
     id: weather_state
     entity_id: ${weather}
     on_value:
@@ -348,14 +388,6 @@ text_sensor:
             if (x == "windy" || x == "windy-variant") return std::string("\U000F059D");
             if (x == "exceptional") return std::string("\U000F05D6");
             return std::string("\U000F0590");
-
-  - platform: homeassistant
-    id: todays_events
-    entity_id: ${events}
-    on_value:
-      - lvgl.label.update:
-          id: events_label
-          text: !lambda return x;
 
   - platform: homeassistant
     id: media_title
@@ -379,6 +411,22 @@ text_sensor:
           id: play_icon
           text: !lambda |-
             return x == "playing" ? std::string("\U000F03E4") : std::string("\U000F040A");
+      # Music just started (after at least 5 s of not playing, so a track
+      # change doesn't count): show the Music page
+      - if:
+          condition:
+            lambda: |-
+              return x == "playing" && !id(music_playing) &&
+                     (id(music_stopped_at) == 0 || millis() - id(music_stopped_at) > 5000);
+          then:
+            - lvgl.tileview.select:
+                id: screens
+                tile_id: music_tile
+                animated: true
+      - lambda: |-
+          bool playing = x == "playing";
+          if (!playing && id(music_playing)) id(music_stopped_at) = millis();
+          id(music_playing) = playing;
 
   - platform: homeassistant
     id: media_picture
@@ -425,65 +473,84 @@ sensor:
                 id: volume_slider
                 value: !lambda return x * 100;
 
-  - platform: homeassistant
-    id: dimmer_brightness
-    entity_id: ${dimmer}
-    attribute: brightness
-    on_value:
-      - lvgl.slider.update:
-          id: dimmer_slider
-          value: !lambda 'return std::isnan(x) ? 0 : x / 2.55f;'
-
   - platform: wifi_signal
     name: Wifi Signal
     update_interval: 60s
 
 binary_sensor:
   - platform: homeassistant
-    id: light_1_on
-    entity_id: ${light_1}
+    id: lamp_1_on
+    entity_id: ${lamp_1}
     trigger_on_initial_state: true
     on_state:
       - lvgl.widget.update:
-          id: light_1_button
+          id: lamps_button
           state:
-            checked: !lambda return x;
+            checked: !lambda return id(lamp_1_on).state || id(lamp_2_on).state || id(lamp_3_on).state;
   - platform: homeassistant
-    id: light_2_on
-    entity_id: ${light_2}
+    id: lamp_2_on
+    entity_id: ${lamp_2}
     trigger_on_initial_state: true
     on_state:
       - lvgl.widget.update:
-          id: light_2_button
+          id: lamps_button
           state:
-            checked: !lambda return x;
+            checked: !lambda return id(lamp_1_on).state || id(lamp_2_on).state || id(lamp_3_on).state;
   - platform: homeassistant
-    id: light_3_on
-    entity_id: ${light_3}
+    id: lamp_3_on
+    entity_id: ${lamp_3}
     trigger_on_initial_state: true
     on_state:
       - lvgl.widget.update:
-          id: light_3_button
+          id: lamps_button
           state:
-            checked: !lambda return x;
+            checked: !lambda return id(lamp_1_on).state || id(lamp_2_on).state || id(lamp_3_on).state;
   - platform: homeassistant
-    id: light_4_on
-    entity_id: ${light_4}
+    id: ambience_1_on
+    entity_id: ${ambience_1}
     trigger_on_initial_state: true
     on_state:
       - lvgl.widget.update:
-          id: light_4_button
+          id: ambience_button
           state:
-            checked: !lambda return x;
+            checked: !lambda return id(ambience_1_on).state || id(ambience_2_on).state;
   - platform: homeassistant
-    id: dimmer_on
-    entity_id: ${dimmer}
+    id: ambience_2_on
+    entity_id: ${ambience_2}
     trigger_on_initial_state: true
     on_state:
       - lvgl.widget.update:
-          id: dimmer_button
+          id: ambience_button
           state:
-            checked: !lambda return x;
+            checked: !lambda return id(ambience_1_on).state || id(ambience_2_on).state;
+
+globals:
+  - id: music_playing
+    type: bool
+    initial_value: "false"
+  - id: music_stopped_at
+    type: uint32_t
+    initial_value: "0"
+
+# Back to Today once no music has played for 1 minute and the screen
+# hasn't been touched for 1 minute
+interval:
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: |-
+                  return !id(music_playing) &&
+                         millis() - id(music_stopped_at) >= 60000 &&
+                         lv_tileview_get_tile_active(id(screens)) != id(today_tile);
+              - lvgl.is_idle:
+                  timeout: 1min
+          then:
+            - lvgl.tileview.select:
+                id: screens
+                tile_id: today_tile
+                animated: true
 
 # ----------------------------------------------------------------- Screens
 lvgl:
@@ -492,21 +559,6 @@ lvgl:
   buffer_size: 12%
   bg_color: ${c_bg}
   default_font: font_body
-
-  # Go back to Today after 2 minutes, unless music is playing on the Music screen
-  on_idle:
-    - timeout: 2min
-      then:
-        - if:
-            condition:
-              lambda: |-
-                return !(id(media_state).state == "playing" &&
-                         lv_tileview_get_tile_active(id(screens)) == id(music_tile));
-            then:
-              - lvgl.tileview.select:
-                  id: screens
-                  tile_id: today_tile
-                  animated: true
 
   style_definitions:
     - id: card
@@ -534,7 +586,7 @@ lvgl:
           id: dots
           align: BOTTOM_MID
           y: -9
-          width: 62
+          width: 88
           height: 10
           styles: plain
           clickable: false
@@ -554,12 +606,17 @@ lvgl:
             - obj:
                 <<: *dot
                 id: dot_music
-                align: CENTER
+                x: 26
                 bg_opa: 35%
             - obj:
                 <<: *dot
                 id: dot_lights
-                align: RIGHT_MID
+                x: 52
+                bg_opa: 35%
+            - obj:
+                <<: *dot
+                id: dot_settings
+                x: 78
                 bg_opa: 35%
       - label:
           id: offline_icon
@@ -595,6 +652,9 @@ lvgl:
               - lvgl.obj.update:
                   id: dot_lights
                   bg_opa: !lambda 'return tile == id(lights_tile) ? LV_OPA_COVER : LV_OPA_30;'
+              - lvgl.obj.update:
+                  id: dot_settings
+                  bg_opa: !lambda 'return tile == id(settings_tile) ? LV_OPA_COVER : LV_OPA_30;'
             tiles:
               # ---------------------------------------------------- Today
               - id: today_tile
@@ -646,24 +706,6 @@ lvgl:
                             text: ""
                             text_font: font_body
                             text_color: ${c_muted}
-                  - obj:
-                      align: TOP_MID
-                      y: 306
-                      width: 448
-                      height: 144
-                      styles: card
-                      pad_all: 16
-                      scrollable: false
-                      clickable: false
-                      widgets:
-                        - label:
-                            id: events_label
-                            align: TOP_LEFT
-                            width: 416
-                            height: 112
-                            long_mode: DOT
-                            text: "Waiting for calendar"
-                            text_font: font_body
 
               # ---------------------------------------------------- Music
               - id: music_tile
@@ -810,58 +852,32 @@ lvgl:
                 column: 2
                 dir: HOR
                 widgets:
-                  - button: &light_button
-                      id: light_1_button
+                  # Three full-width buttons, one per row
+                  - button: &big_button
+                      id: lamps_button
                       x: 16
                       y: 16
-                      width: 218
-                      height: 100
+                      width: 448
+                      height: 128
                       styles: card
-                      pad_left: 14
-                      pad_right: 6
+                      pad_left: 24
+                      pad_right: 12
                       checked:
                         styles: card_on
                       on_click:
-                        - homeassistant.action:
-                            action: homeassistant.toggle
-                            data:
-                              entity_id: ${light_1}
-                      widgets:
-                        - label:
-                            align: LEFT_MID
-                            text: "\U000F1051"
-                            text_font: icons
-                        - label:
-                            align: LEFT_MID
-                            x: 50
-                            text: ${light_1_name}
-                  - button:
-                      <<: *light_button
-                      id: light_2_button
-                      x: 246
-                      on_click:
-                        - homeassistant.action:
-                            action: homeassistant.toggle
-                            data:
-                              entity_id: ${light_2}
-                      widgets:
-                        - label:
-                            align: LEFT_MID
-                            text: "\U000F095F"
-                            text_font: icons
-                        - label:
-                            align: LEFT_MID
-                            x: 50
-                            text: ${light_2_name}
-                  - button:
-                      <<: *light_button
-                      id: light_3_button
-                      y: 128
-                      on_click:
-                        - homeassistant.action:
-                            action: homeassistant.toggle
-                            data:
-                              entity_id: ${light_3}
+                        - if:
+                            condition:
+                              lambda: return id(lamp_1_on).state || id(lamp_2_on).state || id(lamp_3_on).state;
+                            then:
+                              - homeassistant.action:
+                                  action: homeassistant.turn_off
+                                  data:
+                                    entity_id: ${lamp_1}, ${lamp_2}, ${lamp_3}
+                            else:
+                              - homeassistant.action:
+                                  action: homeassistant.turn_on
+                                  data:
+                                    entity_id: ${lamp_1}, ${lamp_2}, ${lamp_3}
                       widgets:
                         - label:
                             align: LEFT_MID
@@ -869,89 +885,27 @@ lvgl:
                             text_font: icons
                         - label:
                             align: LEFT_MID
-                            x: 50
-                            text: ${light_3_name}
+                            x: 64
+                            text: ${lamps_name}
+                            text_font: font_title
                   - button:
-                      <<: *light_button
-                      id: light_4_button
-                      x: 246
-                      y: 128
+                      <<: *big_button
+                      id: ambience_button
+                      y: 160
                       on_click:
-                        - homeassistant.action:
-                            action: homeassistant.toggle
-                            data:
-                              entity_id: ${light_4}
-                      widgets:
-                        - label:
-                            align: LEFT_MID
-                            text: "\U000F0335"
-                            text_font: icons
-                        - label:
-                            align: LEFT_MID
-                            x: 50
-                            text: ${light_4_name}
-                  - button:
-                      <<: *light_button
-                      id: dimmer_button
-                      y: 240
-                      on_click:
-                        - homeassistant.action:
-                            action: homeassistant.toggle
-                            data:
-                              entity_id: ${dimmer}
-                      widgets:
-                        - label:
-                            align: LEFT_MID
-                            text: "\U000F03D8"
-                            text_font: icons
-                        - label:
-                            align: LEFT_MID
-                            x: 50
-                            text: ${dimmer_name}
-                  - obj:
-                      x: 246
-                      y: 240
-                      width: 218
-                      height: 100
-                      styles: card
-                      pad_all: 0
-                      scrollable: false
-                      clickable: false
-                      widgets:
-                        - label:
-                            align: TOP_MID
-                            y: 14
-                            text: "Brightness"
-                            text_color: ${c_muted}
-                        - slider:
-                            id: dimmer_slider
-                            align: BOTTOM_MID
-                            y: -24
-                            width: 166
-                            height: 14
-                            min_value: 0
-                            max_value: 100
-                            bg_color: 0xFFFFFF
-                            bg_opa: 25%
-                            indicator:
-                              bg_color: ${c_accent}
-                            knob:
-                              bg_color: ${c_accent}
-                            on_release:
+                        - if:
+                            condition:
+                              lambda: return id(ambience_1_on).state || id(ambience_2_on).state;
+                            then:
                               - homeassistant.action:
-                                  action: light.turn_on
+                                  action: scene.turn_on
                                   data:
-                                    entity_id: ${dimmer}
-                                    brightness_pct: !lambda 'return str_sprintf("%.0f", (float) x);'
-                  - button:
-                      <<: *light_button
-                      id: scene_on_button
-                      y: 352
-                      on_click:
-                        - homeassistant.action:
-                            action: scene.turn_on
-                            data:
-                              entity_id: ${scene_on}
+                                    entity_id: ${scene_off}
+                            else:
+                              - homeassistant.action:
+                                  action: scene.turn_on
+                                  data:
+                                    entity_id: ${scene_on}
                       widgets:
                         - label:
                             align: LEFT_MID
@@ -959,24 +913,88 @@ lvgl:
                             text_font: icons
                         - label:
                             align: LEFT_MID
-                            x: 50
+                            x: 64
                             text: "Ambience"
+                            text_font: font_title
                   - button:
-                      <<: *light_button
-                      id: scene_off_button
-                      x: 246
-                      y: 352
+                      <<: *big_button
+                      id: garage_button
+                      y: 304
                       on_click:
                         - homeassistant.action:
-                            action: scene.turn_on
+                            action: cover.toggle
                             data:
-                              entity_id: ${scene_off}
+                              entity_id: ${garage}
                       widgets:
                         - label:
+                            id: garage_icon
                             align: LEFT_MID
-                            text: "\U000F0425"
+                            text: "\U000F06D9"
                             text_font: icons
                         - label:
                             align: LEFT_MID
-                            x: 50
-                            text: "Ambience Off"
+                            x: 64
+                            y: -16
+                            text: ${garage_name}
+                            text_font: font_title
+                        - label:
+                            id: garage_status
+                            align: LEFT_MID
+                            x: 64
+                            y: 18
+                            text: "--"
+
+              # ------------------------------------------------- Settings
+              - id: settings_tile
+                row: 0
+                column: 3
+                dir: HOR
+                widgets:
+                  - label:
+                      align: TOP_MID
+                      y: 24
+                      text: "Settings"
+                      text_font: font_title
+                      text_color: ${c_text}
+                  - obj:
+                      align: TOP_MID
+                      y: 84
+                      width: 448
+                      height: 140
+                      styles: card
+                      pad_all: 0
+                      scrollable: false
+                      clickable: false
+                      widgets:
+                        - label:
+                            align: TOP_LEFT
+                            x: 24
+                            y: 20
+                            text: "Screen brightness"
+                        - label:
+                            id: screen_pct
+                            align: TOP_RIGHT
+                            x: -24
+                            y: 20
+                            text: "--"
+                            text_color: ${c_muted}
+                        - slider:
+                            id: screen_slider
+                            align: BOTTOM_MID
+                            y: -36
+                            width: 384
+                            height: 16
+                            min_value: 5
+                            max_value: 100
+                            bg_color: 0xFFFFFF
+                            bg_opa: 25%
+                            indicator:
+                              bg_color: ${c_accent}
+                            knob:
+                              bg_color: ${c_accent}
+                              pad_all: 6
+                            on_value:
+                              - light.turn_on:
+                                  id: backlight
+                                  brightness: !lambda return x / 100.0f;
+                                  transition_length: 0s
