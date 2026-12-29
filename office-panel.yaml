@@ -295,9 +295,8 @@ script:
                 id: clock_label
                 text: !lambda |-
                   auto now = id(ha_time).now();
-                  int hour = now.hour % 12;
                   char buf[8];
-                  snprintf(buf, sizeof(buf), "%d:%02d", hour == 0 ? 12 : hour, now.minute);
+                  snprintf(buf, sizeof(buf), "%02d:%02d", now.hour, now.minute);
                   return std::string(buf);
             - lvgl.label.update:
                 id: date_label
